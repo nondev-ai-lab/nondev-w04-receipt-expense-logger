@@ -1,0 +1,22 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# secrets and local environment
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+token.json
+secrets/
+
+# n8n local data and logs
+.n8n/
+*.log
+
+# dependencies / build output
+node_modules/
+dist/
