@@ -64,6 +64,10 @@ Optional: enable `Flag for a quick check`, pick your Slack channel (placeholder 
 
 ## Validation and honest limits
 
+> **Gemini free tier — privacy:** Google's unpaid Gemini API tier may use inputs/outputs to improve its products and may be reviewed by humans. Do not send sensitive or personal data (especially receipts with full personal/billing details in W04) on the free tier.
+>
+> **EEA / Switzerland / UK notice:** Google's Gemini API terms restrict offering API clients to EEA, Switzerland, and UK users to the paid tier. If you are in those regions or deploy this for users there, review Google's current Gemini API terms and use a paid API key.
+
 - **Import check:** the exact v1.0 JSON in this repo imported cleanly in n8n Cloud on 2026-12-25.
 - **Live execution:** 2026-12-25 (KST) — the exact v1.0 JSON ran in n8n Cloud: **3 runs Succeeded — #14 7.472s (normal receipt), #15 5.9s (email with no amount), #16 6.113s (two receipts in one poll)**, `models/gemini-3.5-flash-lite`, $0.
 - **What the runs showed:** a normal receipt wrote a row with vendor, amount, currency, category, payment, `Confidence: high`. An email without any amount wrote a row with a blank amount and `Confidence: low`, and the `Low confidence?` node sent it down the true (flag) branch — the Slack node itself stays disabled by default. Two receipts in one poll both reached every node and wrote two rows. The second row of run #16 has a blank vendor because that test email did not name a vendor.
