@@ -1,0 +1,659 @@
+{
+  "name": "W04 — Receipt and expense logger",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": true,
+        "filters": {
+          "q": "newer_than:2d (subject:receipt OR subject:invoice OR subject:영수증 OR subject:order OR subject:payment)"
+        }
+      },
+      "id": "8617a5ef-9db5-57c5-b5fe-1a7945a4cf94",
+      "name": "New receipt email",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Flattens every new email into one text block and a short fingerprint (one item per email).\nfunction fingerprint(str) {\n  let h = 2166136261;\n  for (let i = 0; i < str.length; i++) {\n    h ^= str.charCodeAt(i);\n    h = Math.imul(h, 16777619);\n  }\n  return ('00000000' + (h >>> 0).toString(16)).slice(-8);\n}\nconst out = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const m = items[i].json || {};\n  const h = m.headers || {};\n  const subject = m.subject || h.subject || m.Subject || '';\n  let from = m.from;\n  if (from && typeof from === 'object') {\n    from = from.text || (from.value && from.value[0] && (from.value[0].address || from.value[0].name)) || '';\n  }\n  from = from || h.from || h.From || '';\n  let body = m.text || m.textPlain || m.snippet || m.html || '';\n  body = String(body).replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 4000);\n  out.push({\n    json: {\n      subject,\n      from_email: String(from),\n      body_length: body.length,\n      text_status: body.length >= 20 ? 'ok' : 'empty',\n      fingerprint: 'k' + fingerprint(String(from) + '|' + subject + '|' + body.slice(0, 1000)),\n      email_text: 'From: ' + from + '\\nSubject: ' + subject + '\\n\\n' + body\n    },\n    pairedItem: { item: i }\n  });\n}\nreturn out;"
+      },
+      "id": "5a7a816c-293f-57e2-ad79-4ee6e50cd8e3",
+      "name": "Clean email text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Expenses",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "18b10aaf-305c-51dc-86f7-e6fa3a0ffdc4",
+      "name": "Load existing expenses",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        880,
+        300
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Drops emails whose fingerprint is already in the Key column of the Expenses tab.\n// Input: rows read from the sheet by \"Load existing expenses\" (a single empty item when the tab is empty).\nconst seen = new Set();\nfor (const row of $input.all()) {\n  const r = row.json || {};\n  const k = r.Key || r.key || '';\n  if (k) seen.add(String(k).trim());\n}\nconst emails = $('Clean email text').all();\nconst kept = [];\nfor (let i = 0; i < emails.length; i++) {\n  const j = emails[i].json || {};\n  if (j.fingerprint && seen.has(String(j.fingerprint))) continue;\n  kept.push({ json: j });\n}\nreturn kept;"
+      },
+      "id": "caa8a0a8-47f8-5d01-aa0f-f251f1c8a91f",
+      "name": "Skip already logged emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "f36b5d40-3e51-5c9c-958a-eff43e19f41b",
+              "leftValue": "={{ $json.text_status }}",
+              "rightValue": "ok",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "85a7daf5-d14a-50f1-bd39-01d1198f3b16",
+      "name": "Has readable text?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.5-flash-lite",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.5 Flash Lite"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You extract exactly one expense from a receipt email. Read only what is in the text.\n\nReturn ONLY JSON: {\"vendor\":\"\",\"date\":\"YYYY-MM-DD or empty\",\"amount\":null,\"currency\":\"USD|KRW|EUR|...\",\"category\":\"Software|Ads|Supplies|Travel|Meals|Professional services|Rent|Utilities|Other\",\"payment_method\":\"\",\"confidence\":\"high|medium|low\",\"note\":\"<=15 words\"}\n\nRules: amount is a number, no symbols. If the amount is not visible (for example the receipt is only an image), set amount to null and confidence to \"low\". If the date is missing leave it empty. Currency: \"$\" is usually USD unless the text says otherwise; \"₩\" or \"원\" is KRW. Category: pick the single closest one. Return JSON only, with no markdown fences and no text before or after the JSON.\n\nEmail:\n{{ $json.email_text }}"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "id": "64643bcd-5ee7-56d1-b698-274b72318685",
+      "name": "Extract the expense",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1840,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parses each Gemini reply (all parts joined) into one raw expense per email.\n// Never throws: a reply that is not valid JSON becomes a low-confidence row with a note.\nfunction replyText(json) {\n  const c = json.content;\n  if (c && Array.isArray(c.parts)) return c.parts.map(p => (p && p.text) ? p.text : '').join('');\n  if (typeof c === 'string') return c;\n  if (typeof json.text === 'string') return json.text;\n  return '';\n}\nfunction sourceEmail(idx) {\n  try {\n    const m = $('Skip already logged emails').itemMatching(idx);\n    if (m && m.json) return m.json;\n  } catch (e) { /* fall back to the index lookup below */ }\n  const all = $('Skip already logged emails').all();\n  return (all[idx] && all[idx].json) || {};\n}\nconst items = $input.all();\nreturn items.map((item, i) => {\n  const mail = sourceEmail(i);\n  const src = replyText(item.json || {});\n  let clean = String(src).replace(/```json/gi, '').replace(/```/g, '').trim();\n  const match = clean.match(/\\{[\\s\\S]*\\}/);\n  if (match) clean = match[0];\n  let data = null;\n  try {\n    data = JSON.parse(clean);\n    if (!data || typeof data !== 'object' || Array.isArray(data)) data = null;\n  } catch (e) {\n    data = null;\n  }\n  return {\n    json: {\n      date: data && data.date ? data.date : '',\n      vendor: data && data.vendor ? data.vendor : '',\n      amount: (data && data.amount !== null && data.amount !== undefined) ? data.amount : '',\n      currency: data && data.currency ? data.currency : '',\n      category: data && data.category ? data.category : 'Other',\n      payment_method: data && data.payment_method ? data.payment_method : '',\n      confidence: data && data.confidence ? data.confidence : 'low',\n      source_subject: mail.subject || '',\n      fingerprint: mail.fingerprint || '',\n      note: data ? (data.note || '') : 'Model reply could not be parsed - check this email'\n    },\n    pairedItem: { item: i }\n  };\n});"
+      },
+      "id": "51ed27d1-5cc8-5efa-a508-96435d4b8de4",
+      "name": "Parse expense",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Emails with too little text (image-only receipts, empty bodies) skip Gemini and get a manual-check row.\nreturn $input.all().map((item, i) => {\n  const m = item.json || {};\n  return {\n    json: {\n      date: '', vendor: '', amount: '', currency: '', category: 'Other', payment_method: '',\n      confidence: 'low',\n      source_subject: m.subject || '',\n      fingerprint: m.fingerprint || '',\n      note: 'No readable text (image or attachment only) - open this email and enter the amount by hand'\n    },\n    pairedItem: { item: i }\n  };\n});"
+      },
+      "id": "33099ae3-8c7c-5dd1-8dc5-2c0851e20f4a",
+      "name": "Queue unreadable email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1840,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Gemini failed after its retries (for example HTTP 429 or a wrong API key): keep a row so the email is not lost.\nfunction sourceEmail(idx) {\n  try {\n    const m = $('Skip already logged emails').itemMatching(idx);\n    if (m && m.json) return m.json;\n  } catch (e) { /* keep going with what we have */ }\n  return {};\n}\nreturn $input.all().map((item, i) => {\n  const r = item.json || {};\n  const e = r.error;\n  let detail = '';\n  if (typeof e === 'string') detail = e;\n  else if (e && typeof e === 'object') detail = e.message || e.description || '';\n  const mail = sourceEmail(i);\n  const base = 'Gemini call failed after 3 tries - check the API key, quota or 429 limit, then delete this row and re-run';\n  return {\n    json: {\n      date: '', vendor: '', amount: '', currency: '', category: 'Other', payment_method: '',\n      confidence: 'low',\n      source_subject: mail.subject || '',\n      fingerprint: mail.fingerprint || '',\n      note: (base + (detail ? ' (' + String(detail).slice(0, 60) + ')' : '')).slice(0, 200)\n    },\n    pairedItem: { item: i }\n  };\n});"
+      },
+      "id": "abf5c7c8-f025-5eee-92ae-9d9ad6594d80",
+      "name": "Queue failed extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalises every path (parsed, unreadable, failed) into the 11 Expenses columns.\nconst CATEGORIES = ['Software', 'Ads', 'Supplies', 'Travel', 'Meals', 'Professional services', 'Rent', 'Utilities', 'Other'];\nconst clean = (v) => String(v === null || v === undefined ? '' : v).replace(/\\s+/g, ' ').trim();\nreturn $input.all().map((item, i) => {\n  const r = item.json || {};\n  const conf = clean(r.confidence).toLowerCase();\n  const confidence = (conf === 'high' || conf === 'medium') ? conf : 'low';\n  const cat = clean(r.category);\n  const category = CATEGORIES.indexOf(cat) >= 0 ? cat : 'Other';\n  let amount = r.amount;\n  if (typeof amount === 'string') {\n    const t = amount.trim();\n    const n = Number(t.replace(/[^0-9.\\-]/g, ''));\n    amount = t === '' ? '' : (isNaN(n) ? t : n);\n  }\n  if (amount === null || amount === undefined) amount = '';\n  return {\n    json: {\n      date: clean(r.date).slice(0, 10),\n      vendor: clean(r.vendor).slice(0, 120),\n      amount,\n      currency: clean(r.currency).toUpperCase().slice(0, 8),\n      category,\n      payment_method: clean(r.payment_method).slice(0, 60),\n      confidence,\n      source_subject: clean(r.source_subject).slice(0, 200),\n      note: clean(r.note).slice(0, 200),\n      logged_at: $now.toFormat('yyyy-LL-dd HH:mm'),\n      key: clean(r.fingerprint),\n      needs_check: confidence === 'low' ? 'yes' : 'no'\n    },\n    pairedItem: { item: i }\n  };\n});"
+      },
+      "id": "56c08cd2-7ed7-54c7-bc82-0d34969c7826",
+      "name": "Prepare expense row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2480,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Expenses",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Date": "={{ $json.date }}",
+            "Vendor": "={{ $json.vendor }}",
+            "Amount": "={{ $json.amount }}",
+            "Currency": "={{ $json.currency }}",
+            "Category": "={{ $json.category }}",
+            "Payment": "={{ $json.payment_method }}",
+            "Confidence": "={{ $json.confidence }}",
+            "Source": "={{ $json.source_subject }}",
+            "Note": "={{ $json.note }}",
+            "LoggedAt": "={{ $json.logged_at }}",
+            "Key": "={{ $json.key }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Vendor",
+              "displayName": "Vendor",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Currency",
+              "displayName": "Currency",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Category",
+              "displayName": "Category",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Payment",
+              "displayName": "Payment",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Confidence",
+              "displayName": "Confidence",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Source",
+              "displayName": "Source",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Note",
+              "displayName": "Note",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "LoggedAt",
+              "displayName": "LoggedAt",
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "Key",
+              "displayName": "Key",
+              "type": "string",
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "f52f48eb-46df-58cd-8b1c-77bcfebcb09e",
+      "name": "Log to Expenses",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2800,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "39240397-dcb7-54b4-bceb-268339195a68",
+              "leftValue": "={{ $('Prepare expense row').item.json.needs_check }}",
+              "rightValue": "yes",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "10a973c1-5e9b-5226-b012-ae7dfdaafd5f",
+      "name": "Low confidence?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3120,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "YOUR_SLACK_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "={{ 'Receipt needs a 10-second check: ' + $('Prepare expense row').item.json.vendor + ' ' + $('Prepare expense row').item.json.amount + ' ' + $('Prepare expense row').item.json.currency + ' — ' + $('Prepare expense row').item.json.note }}",
+        "otherOptions": {}
+      },
+      "id": "38e1aa83-385f-53db-a199-ce98afcb49ce",
+      "name": "Flag for a quick check",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        3440,
+        300
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "content": "### How it works\nFor solo founders and bookkeepers who want receipt emails in one expense sheet without typing. The Gmail Trigger checks every minute for new mail from the last 2 days whose subject contains receipt, invoice, 영수증, order or payment. A Code node strips HTML, keeps 4,000 characters and adds a fingerprint. It reads the existing Expenses rows once and skips any email whose fingerprint is already in the Key column. Emails with less than 20 characters of text skip Gemini and get a manual-check row; the rest go to Google Gemini (models/gemini-3.5-flash-lite), which extracts vendor, date, amount, currency, category, payment method, confidence and note as JSON. A reply that is not valid JSON, or a Gemini call that fails after 3 retries, still produces a low-confidence row with a note. Every row is normalised and appended to the Expenses tab; low-confidence rows can be flagged in Slack.\n\n### Setup\nConnect Gmail, Google Sheets and Google Gemini credentials (Slack only if you enable the flag). Create an Expenses tab with these row-1 headers: Date, Vendor, Amount, Currency, Category, Payment, Confidence, Source, Note, LoggedAt, Key. In both Google Sheets nodes pick your spreadsheet and the Expenses tab (replace YOUR_GOOGLE_SHEET_ID). Send yourself a test receipt, click Execute workflow, check the row, then activate.\n\n### Limits\nTested live on n8n Cloud (2026-12-27, v1.1): a readable receipt wrote one high-confidence row, a 2-character email took the manual-check row, and a repeated poll was skipped as a duplicate. Image-only receipts get a manual-check row (no OCR). On HTTP 429 Gemini retries 3 times, 3 seconds apart; a real 429 and the failed-call branch were not force-tested.\n\n### Customization\nEdit the Gmail query, the JSON fields and categories in \"Extract the expense\", the 20-character text guard, or the model name.",
+        "height": 800,
+        "width": 640
+      },
+      "id": "0917d1da-68a9-504c-8ede-49e628d14f95",
+      "name": "Overview — how it works and setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        80,
+        -670
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1 · Trigger and clean\nThe Gmail Trigger polls every minute for recent mail whose subject mentions receipt, invoice, 영수증, order or payment. A Code node strips HTML, keeps 4,000 characters and adds a fingerprint for de-duplication.",
+        "height": 380,
+        "width": 628,
+        "color": 7
+      },
+      "id": "f64b713c-df28-58b4-b695-f891a9842ce7",
+      "name": "1 · Trigger and clean",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        192,
+        170
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2 · Skip already logged emails\nReads the existing Expenses rows once, then drops any email whose fingerprint is already stored in the Key column, so a repeated poll never writes the same receipt twice.",
+        "height": 380,
+        "width": 628,
+        "color": 7
+      },
+      "id": "3d1e8edd-4240-5b3d-a77f-ae2c90f208c1",
+      "name": "2 · Skip already logged emails",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        832,
+        170
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3 · Guard and extract\nEmails under 20 characters of text skip Gemini and are queued for a manual check. The rest call Gemini (models/gemini-3.5-flash-lite) with 3 retries; a failed call is queued as a low-confidence row.",
+        "height": 780,
+        "width": 948,
+        "color": 7
+      },
+      "id": "240f7f14-dc54-581d-b8a8-eabb8bccdc7e",
+      "name": "3 · Guard and extract",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1472,
+        170
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 4 · Prepare and log\nEvery path is normalised to the 11 Expenses columns and appended as one row. Key holds the fingerprint that blocks duplicates; nothing is dropped when confidence is low.",
+        "height": 380,
+        "width": 628,
+        "color": 7
+      },
+      "id": "3208a865-fbea-5e25-aace-6bb15bbbe672",
+      "name": "4 · Prepare and log",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2432,
+        170
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 5 · Flag low confidence\nOnly rows with confidence low reach the Slack flag. The Slack node is optional and disabled by default: enable it and pick your channel to get a one-line reminder.",
+        "height": 380,
+        "width": 628,
+        "color": 7
+      },
+      "id": "3d912259-6082-567b-9062-8a29f9d25ddb",
+      "name": "5 · Flag low confidence",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        3072,
+        170
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Before your first run\nCreate the Expenses tab with the 11 headers (last column Key) and set YOUR_GOOGLE_SHEET_ID on both Google Sheets nodes.",
+        "height": 120,
+        "width": 300,
+        "color": 3
+      },
+      "id": "e8a2fa8d-7578-5251-a8fa-a6d5085a558d",
+      "name": "Before your first run",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2790,
+        30
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Troubleshooting\n429 or a failed Gemini call: the email is logged with Confidence low and a note. No matching mail: the trigger returns nothing and the run ends. Wrong tab or headers: the Sheets node errors before writing.",
+        "height": 150,
+        "width": 360,
+        "color": 7
+      },
+      "id": "06bc55db-3a4a-5885-bef6-cd81d53a0f29",
+      "name": "Troubleshooting",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        80,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Privacy and dry runs\nFree Gemini tier: Google may use inputs and outputs to improve its products, so avoid sensitive billing data. EEA, Switzerland and UK users need the paid tier. Dry run: disable Log to Expenses, execute once, inspect Prepare expense row.",
+        "height": 150,
+        "width": 360,
+        "color": 7
+      },
+      "id": "cb435275-a28d-5e63-8f23-9770af9347e1",
+      "name": "Privacy and dry runs",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        80,
+        800
+      ]
+    }
+  ],
+  "connections": {
+    "New receipt email": {
+      "main": [
+        [
+          {
+            "node": "Clean email text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean email text": {
+      "main": [
+        [
+          {
+            "node": "Load existing expenses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load existing expenses": {
+      "main": [
+        [
+          {
+            "node": "Skip already logged emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip already logged emails": {
+      "main": [
+        [
+          {
+            "node": "Has readable text?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has readable text?": {
+      "main": [
+        [
+          {
+            "node": "Extract the expense",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Queue unreadable email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract the expense": {
+      "main": [
+        [
+          {
+            "node": "Parse expense",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Queue failed extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse expense": {
+      "main": [
+        [
+          {
+            "node": "Prepare expense row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Queue unreadable email": {
+      "main": [
+        [
+          {
+            "node": "Prepare expense row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Queue failed extraction": {
+      "main": [
+        [
+          {
+            "node": "Prepare expense row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare expense row": {
+      "main": [
+        [
+          {
+            "node": "Log to Expenses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Expenses": {
+      "main": [
+        [
+          {
+            "node": "Low confidence?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Low confidence?": {
+      "main": [
+        [
+          {
+            "node": "Flag for a quick check",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "0a4bb403-517d-55f3-9e64-567333876f03",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
